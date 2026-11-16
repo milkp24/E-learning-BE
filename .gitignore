@@ -21,3 +21,10 @@ ENV/
 .vscode/
 .idea/
 *.swp
+
+# Additional sensitive and generated files
+.env.*
+!.env.example
+.env.backup*
+instance/
+*.log
