@@ -2,7 +2,7 @@ import uuid
 from sqlalchemy import func, or_
 from app.extensions import db
 from app.models.user import User, UserProfile
-from app.models.role import Role
+from app.models.role import Role, Permission
 from app.models.admin import AuditLog
 from app.models.classroom import ClassroomMember, Lesson
 from app.models.progress import LearningProgress, LessonProgress
@@ -38,17 +38,34 @@ class UserService:
             raise UserServiceError("User not found.", 404, "Not Found")
         return {"user": current_user.to_dict()}
 
+    # ฟิลด์ที่ห้ามแก้ไขผ่าน PUT /users/me/profile (FB-08)
+    PROFILE_PROTECTED_FIELDS = frozenset({
+        "email", "role", "roles", "role_name", "role_names", "user_role",
+        "status", "password", "password_hash", "user_id",
+    })
+
     @classmethod
     def update_my_profile(cls, current_user: User | None, data: dict) -> dict:
         """Update profile information (display_name, profile_image) for authenticated user."""
         if not current_user:
             raise UserServiceError("User not found.", 404, "Not Found")
 
-        if not data:
+        if not data or not isinstance(data, dict):
             raise UserServiceError("JSON body is required.", 400, "Bad Request")
 
         if not current_user.profile:
             raise UserServiceError("User profile not found.", 404, "Not Found")
+
+        # FB-08: หน้าข้อมูลส่วนตัวห้ามแก้ไขอีเมล บทบาท สถานะ หรือรหัสผ่าน
+        # ปฏิเสธทั้งคำขอ (ไม่บันทึกฟิลด์อื่นด้วย) เพื่อไม่ให้เกิดการแก้ไขบางส่วนแบบเงียบ ๆ
+        protected_fields = sorted(cls.PROFILE_PROTECTED_FIELDS.intersection(data.keys()))
+        if protected_fields:
+            raise UserServiceError(
+                "ไม่สามารถแก้ไขอีเมลหรือบทบาทจากหน้าข้อมูลส่วนตัวได้ "
+                f"(ฟิลด์ที่ไม่อนุญาต: {', '.join(protected_fields)}) กรุณาติดต่อผู้ดูแลระบบ",
+                400,
+                "Validation Error",
+            )
 
         if "display_name" in data:
             new_name = data.get("display_name")
@@ -822,10 +839,18 @@ class UserService:
             User.roles.any(Role.role_name.in_(["super_admin", "admin", "instructor"]))
         ).order_by(User.created_at.desc()).all()
 
+        total_permissions = Permission.query.count()
+
         results = []
         for u in staff_users:
             role_names = [r.role_name for r in u.roles]
             primary = "super_admin" if "super_admin" in role_names else ("admin" if "admin" in role_names else "instructor")
+            # FB-18: สิทธิ์ที่มีผลจริง = ผลรวม (union) ของสิทธิ์จากทุก Role ที่ผู้ใช้มี ไม่นับซ้ำ
+            effective_permissions = sorted({
+                p.permission_name
+                for r in u.roles
+                for p in r.permissions.all()
+            })
             results.append({
                 "id": str(u.user_id),
                 "name": u.profile.display_name if u.profile else u.email,
@@ -834,7 +859,9 @@ class UserService:
                 "roles": role_names,
                 "status": u.status,
                 "createdAt": u.created_at.strftime("%Y-%m-%d") if u.created_at else "",
-                "customPermissions": {}
+                "customPermissions": {},
+                "permissions": effective_permissions,
+                "permission_count": len(effective_permissions),
             })
 
-        return {"staff": results, "total": len(results)}
+        return {"staff": results, "total": len(results), "total_permissions": total_permissions}
