@@ -1,3 +1,8 @@
+# =====================================================================
+# models/__init__.py: รวม import ของทุก Model ไว้ที่เดียว
+# เพื่อให้ Flask-Migrate มองเห็นทุกตาราง และให้ที่อื่น import ได้จาก app.models
+# =====================================================================
+
 # Module 1: User & Access
 from app.models.user import (
     User,
@@ -63,6 +68,7 @@ from app.models.progress import (
     LearningProgress,
     LessonProgress,
     EpisodeProgress,
+    ContentProgress,
     LearningActivity,
     Skill,
     UserSkill,
@@ -187,6 +193,7 @@ __all__ = [
     "LearningProgress",
     "LessonProgress",
     "EpisodeProgress",
+    "ContentProgress",
     "LearningActivity",
     "Skill",
     "UserSkill",

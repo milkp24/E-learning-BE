@@ -9,6 +9,46 @@ from app.extensions import db
 # ตารางเสริม: ClassroomMember (Enrollment), Journal (บันทึกการเรียนรู้)
 # =====================================================================
 
+# ---------------------------------------------------------------------
+# สถานะคอร์ส (Classroom.status) มี 4 ค่า
+#   draft    = ฉบับร่าง     กำลังทำเนื้อหา เห็นเฉพาะเจ้าของคอร์สและ Admin
+#   pending  = รอตรวจสอบ   ผู้สอนส่งขอเผยแพร่ รอผู้มีสิทธิ์ courses.publish อนุมัติ
+#   active   = เผยแพร่แล้ว  ทุกคนเห็น (รวม Guest) และลงทะเบียนได้
+#   archived = เก็บถาวร     ซ่อนจากรายการคอร์ส ไม่รับลงทะเบียนใหม่
+#                           ผู้ที่ลงทะเบียนแล้วยังเข้าเรียนได้ กู้คืนกลับเป็นฉบับร่างได้
+# คอร์สที่ไม่ใช่ active: เห็นได้เฉพาะผู้ที่จัดการคอร์สได้ และผู้เรียนที่ลงทะเบียนไว้แล้ว
+# การเปลี่ยนสถานะทำผ่าน ClassroomService.change_status เท่านั้น (ตรวจสิทธิ์ตาม Permission Matrix)
+# ---------------------------------------------------------------------
+COURSE_STATUS_DRAFT = "draft"
+COURSE_STATUS_PENDING = "pending"
+COURSE_STATUS_ACTIVE = "active"
+COURSE_STATUS_ARCHIVED = "archived"
+COURSE_STATUSES = (
+    COURSE_STATUS_DRAFT,
+    COURSE_STATUS_PENDING,
+    COURSE_STATUS_ACTIVE,
+    COURSE_STATUS_ARCHIVED,
+)
+# ---------------------------------------------------------------------
+# การมองเห็นคอร์ส (Classroom.visibility) ข้อ 1 ใช้กับคอร์สที่เผยแพร่แล้ว (active)
+#   public  = สาธารณะ     ทุกคนเห็นในรายการ รวม Guest
+#   members = จำกัดสิทธิ์  เห็นและลงทะเบียนได้เฉพาะผู้ที่เข้าสู่ระบบแล้ว (Guest ไม่เห็น)
+#   hidden  = ซ่อน        ไม่ขึ้นในรายการของใคร เข้าได้เฉพาะผู้เรียนที่ลงทะเบียน/ถูกเพิ่มไว้
+# เจ้าของคอร์สและ Admin เห็นทุกคอร์สเสมอ (กติกาอยู่ที่ ClassroomService.can_view_classroom)
+# ---------------------------------------------------------------------
+COURSE_VISIBILITY_PUBLIC = "public"
+COURSE_VISIBILITY_MEMBERS = "members"
+COURSE_VISIBILITY_HIDDEN = "hidden"
+COURSE_VISIBILITIES = (COURSE_VISIBILITY_PUBLIC, COURSE_VISIBILITY_MEMBERS, COURSE_VISIBILITY_HIDDEN)
+
+# ชื่อเรียกเดิมที่เคยใช้ในโค้ด จะถูกแปลงเป็นค่ามาตรฐานก่อนบันทึก
+# (ข้อมูลเก่าในฐานข้อมูลแปลงด้วย migration c3a1d5e7f902)
+COURSE_STATUS_ALIASES = {
+    "published": COURSE_STATUS_ACTIVE,
+    "under_review": COURSE_STATUS_PENDING,
+    "inactive": COURSE_STATUS_ARCHIVED,
+}
+
 
 class CourseCategory(db.Model):
     """Course category taxonomy (Module 2.1)."""
@@ -86,10 +126,25 @@ class Classroom(db.Model):
         db.String(512),
         nullable=True
     )
+    # สถานะคอร์ส: ค่าที่ใช้ได้ดู COURSE_STATUSES ด้านบนของไฟล์
+    # คอร์สใหม่เริ่มเป็นฉบับร่าง ต้องกดเผยแพร่ก่อนผู้เรียนจึงจะเห็น
     status = db.Column(
         db.String(30),
         nullable=False,
-        default="active"
+        default=COURSE_STATUS_DRAFT
+    )
+    # เหตุผลล่าสุดที่ผู้ตรวจไม่อนุมัติการเผยแพร่ (แสดงให้ผู้สอนเห็นบนคอร์ส)
+    # ล้างค่าเมื่อส่งตรวจใหม่หรือเผยแพร่สำเร็จ
+    review_note = db.Column(
+        db.Text,
+        nullable=True
+    )
+    # การมองเห็น: ค่าที่ใช้ได้ดู COURSE_VISIBILITIES ด้านบนของไฟล์
+    visibility = db.Column(
+        db.String(20),
+        nullable=False,
+        default=COURSE_VISIBILITY_PUBLIC,
+        server_default=COURSE_VISIBILITY_PUBLIC,
     )
     created_at = db.Column(
         db.DateTime(timezone=True),
@@ -136,6 +191,11 @@ class Classroom(db.Model):
         lazy="dynamic"
     )
 
+    @property
+    def is_published(self) -> bool:
+        """คอร์สเผยแพร่แล้วหรือยัง (Guest และผู้เรียนทั่วไปเห็นได้)"""
+        return self.status == COURSE_STATUS_ACTIVE
+
     def has_member(self, user_id) -> bool:
         """ตรวจสอบว่าผู้ใช้เป็นสมาชิก (ลงทะเบียน) ในคอร์สนี้หรือไม่"""
         str_id = str(user_id)
@@ -154,6 +214,8 @@ class Classroom(db.Model):
             "description": self.description,
             "thumbnail_url": self.thumbnail_url,
             "status": self.status,
+            "review_note": self.review_note,
+            "visibility": self.visibility or COURSE_VISIBILITY_PUBLIC,
             "member_count": len(self.members),
             "lesson_count": len(self.lessons),
             "chapter_count": len(self.chapters) if self.chapters else len(self.lessons),
@@ -262,6 +324,7 @@ class ClassroomMember(db.Model):
         nullable=False,
         index=True
     )
+    # สถานะการลงทะเบียน: ตอนนี้ใช้แค่ "enrolled"
     status = db.Column(
         db.String(30),
         nullable=False,
@@ -508,6 +571,8 @@ class Content(db.Model):
         nullable=True,
         index=True
     )
+    # ชนิดเนื้อหา: text, video, pdf, image, code, youtube
+    # (ค่าที่อนุญาตกำหนดใน utils/validators.py: ALLOWED_CONTENT_TYPES)
     content_type = db.Column(
         db.String(30),
         nullable=False
@@ -569,6 +634,7 @@ class Journal(db.Model):
     - user_id: ผูกกับ User แบบ ON DELETE CASCADE (หากผู้ใช้ถูกลบ บันทึกจะถูกลบตาม)
     - classroom_id: ผูกกับ Course แบบ ON DELETE SET NULL (หากคอร์สถูกลบ บันทึกของผู้เรียนจะไม่สูญหาย)
     - episode_id: ผูกกับ Episode แบบ ON DELETE SET NULL (หาก Episode ถูกลบ บันทึกของผู้เรียนจะไม่สูญหาย)
+    - lesson_id: ผูกกับบทเรียน (ข้อ 27) ON DELETE SET NULL หน้าคอร์สใช้แสดงว่าบทไหนมีบันทึก
     """
 
     __tablename__ = "journals"
@@ -593,6 +659,12 @@ class Journal(db.Model):
     episode_id = db.Column(
         UUID(as_uuid=True),
         db.ForeignKey("episodes.episode_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True
+    )
+    lesson_id = db.Column(
+        UUID(as_uuid=True),
+        db.ForeignKey("lessons.lesson_id", ondelete="SET NULL"),
         nullable=True,
         index=True
     )
@@ -629,6 +701,10 @@ class Journal(db.Model):
         "Episode",
         backref=db.backref("journals", lazy="dynamic")
     )
+    lesson = db.relationship(
+        "Lesson",
+        backref=db.backref("journals", lazy="dynamic")
+    )
 
     def to_dict(self) -> dict:
         """แปลงข้อมูล Journal เป็น Dictionary"""
@@ -640,6 +716,8 @@ class Journal(db.Model):
             "course_title": self.classroom.title if self.classroom else None,
             "episode_id": str(self.episode_id) if self.episode_id else None,
             "episode_title": self.episode.title if self.episode else None,
+            "lesson_id": str(self.lesson_id) if self.lesson_id else None,
+            "lesson_title": self.lesson.title if self.lesson else None,
             "title": self.title,
             "content": self.content,
             "created_at": self.created_at.isoformat() if self.created_at else None,
