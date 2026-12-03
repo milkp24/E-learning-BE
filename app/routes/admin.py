@@ -7,6 +7,7 @@ from app.services.settings_service import SettingsService, SettingsServiceError
 from app.services.audit_log_service import AuditLogService, AuditLogServiceError
 from app.services.analytics_service import AnalyticsService, AnalyticsServiceError
 from app.services.security_service import SecurityService, SecurityServiceError
+from app.utils.errors import internal_error
 
 admin_bp = Blueprint("admin", __name__, url_prefix="/api/v1")
 
@@ -65,11 +66,14 @@ def create_user():
 @admin_bp.route("/admin/users/<user_id>/status", methods=["PUT"])
 @roles_required("admin")
 def update_user_status(user_id):
-    """เปลี่ยนสถานะผู้ใช้ เช่น 'active', 'inactive', 'suspended'"""
+    """เปลี่ยนสถานะผู้ใช้ เช่น 'active', 'inactive', 'suspended'
+
+    Endpoint หลักสำหรับเปลี่ยนสถานะบัญชี (ข้อ 23) ส่วน PATCH /admin/users/<id> รับ status ได้ด้วย
+    แต่ทั้งสองทางตรวจด้วยกติกาเดียวกัน (UserService._resolve_status_change)"""
     caller = get_current_user()
     data = request.get_json(silent=True)
     try:
-        res = UserService.update_user_status(user_id, caller, data)
+        res = UserService.update_user_status(user_id, caller, data, remote_addr=request.remote_addr)
         return jsonify(res), 200
     except UserServiceError as e:
         return jsonify({"error": e.error, "message": e.message}), e.status_code
@@ -158,6 +162,21 @@ def get_staff_list():
     caller = get_current_user()
     try:
         res = UserService.get_staff_list(caller)
+        return jsonify(res), 200
+    except UserServiceError as e:
+        return jsonify({"error": e.error, "message": e.message}), e.status_code
+
+
+@admin_bp.route("/admin/staff/<user_id>/permissions", methods=["PUT"])
+@roles_required("super_admin")
+def update_staff_permissions(user_id):
+    """ข้อ 11: บันทึกสิทธิ์เฉพาะบุคคลของเจ้าหน้าที่ (Super Admin Only)"""
+    caller = get_current_user()
+    data = request.get_json(silent=True)
+    try:
+        res = UserService.update_staff_permission_overrides(
+            user_id, caller, data, remote_addr=request.remote_addr
+        )
         return jsonify(res), 200
     except UserServiceError as e:
         return jsonify({"error": e.error, "message": e.message}), e.status_code
@@ -305,14 +324,24 @@ def export_reports():
 # 5. Audit Logs (Delegated to AuditLogService)
 # =====================================================================
 
+def _audit_filters():
+    """อ่านตัวกรอง Audit Log จาก query string"""
+    return {
+        "search": request.args.get("search", "").strip().lower()[:100],
+        "action_filter": request.args.get("action", "").strip()[:80],
+        "category": request.args.get("category", "").strip()[:20],
+        "user_query": request.args.get("user", "").strip()[:100],
+        "entity_type": request.args.get("entity_type", "").strip()[:50],
+        "date_from": request.args.get("date_from", "").strip(),
+        "date_to": request.args.get("date_to", "").strip(),
+    }
+
+
 @admin_bp.route("/admin/audit-logs", methods=["GET"])
 @roles_required("super_admin")
 def get_audit_logs():
-    """Real audit logs from PostgreSQL audit_logs table."""
+    """Audit Log: ค้นหาและกรองตามผู้ใช้ ประเภทกิจกรรม การกระทำ และช่วงวันที่ (Phase 2 ข้อ 20)"""
     caller = get_current_user()
-    search = request.args.get("search", "").strip().lower()
-    action_filter = request.args.get("action", "").strip()
-
     try:
         page = max(1, int(request.args.get("page", 1)))
         per_page = min(100, max(1, int(request.args.get("per_page", 20))))
@@ -321,21 +350,38 @@ def get_audit_logs():
         per_page = 20
 
     try:
-        res = AuditLogService.get_audit_logs(
-            caller=caller,
-            search=search,
-            action_filter=action_filter,
-            page=page,
-            per_page=per_page
-        )
+        res = AuditLogService.get_audit_logs(caller=caller, page=page, per_page=per_page, **_audit_filters())
         return jsonify(res), 200
     except AuditLogServiceError as e:
         return jsonify({"error": e.error, "message": e.message}), e.status_code
+    except Exception as e:
+        return internal_error(e)
 
 
-# =====================================================================
-# 6. Security Overview (Delegated to SecurityService)
-# =====================================================================
+@admin_bp.route("/admin/audit-logs/options", methods=["GET"])
+@roles_required("super_admin")
+def get_audit_log_options():
+    """ตัวเลือกในตัวกรองหน้า Audit Log"""
+    try:
+        return jsonify(AuditLogService.get_filter_options()), 200
+    except Exception as e:
+        return internal_error(e)
+
+
+@admin_bp.route("/admin/audit-logs/export", methods=["GET"])
+@roles_required("super_admin")
+def export_audit_logs():
+    """ส่งออก Audit Log ตามตัวกรองเป็น CSV (สูงสุด 10,000 รายการล่าสุด)"""
+    try:
+        body = AuditLogService.export_csv(**_audit_filters())
+    except AuditLogServiceError as e:
+        return jsonify({"error": e.error, "message": e.message}), e.status_code
+    except Exception as e:
+        return internal_error(e)
+
+    return Response(body, mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="audit-log.csv"'})
+
 
 @admin_bp.route("/admin/security/overview", methods=["GET"])
 @roles_required("super_admin")

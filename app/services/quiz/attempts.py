@@ -20,6 +20,7 @@ from app.services.quiz.evaluation import (
     evaluate_matching,
     evaluate_multiple_choice,
     evaluate_ordering,
+    evaluate_short_answer,
     evaluate_scenario,
     evaluate_simulation,
     parse_matching_pair,
@@ -65,7 +66,14 @@ def validate_user_quiz_access(quiz: Quiz, user: User) -> tuple[bool, str, int]:
     if course.has_member(user.user_id):
         return True, "", 200
 
-    return False, "Access denied: you must be enrolled in this course to take the quiz.", 403
+    return False, "กรุณาลงทะเบียนเรียนคอร์สนี้ก่อนทำแบบทดสอบ", 403
+
+
+def _can_manage_quiz(quiz, user) -> bool:
+    if user.has_role("admin") or user.has_role("super_admin"):
+        return True
+    course = quiz.course or (quiz.lesson.classroom if quiz.lesson else None)
+    return bool(course and str(course.instructor_id) == str(user.user_id))
 
 
 def start_quiz_attempt(quiz_id: uuid.UUID, user_id: uuid.UUID) -> tuple[dict | None, str, int]:
@@ -76,7 +84,7 @@ def start_quiz_attempt(quiz_id: uuid.UUID, user_id: uuid.UUID) -> tuple[dict | N
     """
     quiz = db.session.get(Quiz, quiz_id)
     if not quiz:
-        return None, "Quiz not found.", 404
+        return None, "ไม่พบแบบทดสอบนี้ อาจถูกลบไปแล้ว", 404
 
     user = db.session.get(User, user_id)
     if not user:
@@ -85,6 +93,21 @@ def start_quiz_attempt(quiz_id: uuid.UUID, user_id: uuid.UUID) -> tuple[dict | N
     has_access, err_msg, status_code = validate_user_quiz_access(quiz, user)
     if not has_access:
         return None, err_msg, status_code
+
+    # ช่วงเวลาเปิดทำ (ผู้สอนเจ้าของคอร์สและ Admin ทดลองทำได้เสมอ)
+    if quiz.condition and not _can_manage_quiz(quiz, user):
+        state = quiz.condition.availability()
+        if state == "not_yet_open":
+            return None, "แบบทดสอบนี้ยังไม่เปิดให้ทำ กรุณารอถึงวันเปิด", 403
+        if state == "closed":
+            return None, "แบบทดสอบนี้ปิดแล้ว ไม่สามารถเริ่มทำได้", 403
+
+    # แบบทดสอบท้ายบท: ผู้เรียนต้องเรียนบทก่อนหน้าให้จบก่อน (ผู้สอนเจ้าของคอร์สและ Admin ผ่านเสมอ)
+    if quiz.lesson:
+        from app.services.lesson_service import LessonService
+        unlocked, _reason = LessonService.is_lesson_unlocked_for_user(quiz.lesson, user)
+        if not unlocked:
+            return None, "แบบทดสอบนี้ยังล็อกอยู่ กรุณาเรียนบทก่อนหน้าให้จบก่อน", 403
 
     # PostgreSQL transaction-scoped advisory lock (Option B) for deterministic serialization per (quiz_id, user_id)
     if db.engine.dialect.name == "postgresql":
@@ -103,7 +126,7 @@ def start_quiz_attempt(quiz_id: uuid.UUID, user_id: uuid.UUID) -> tuple[dict | N
         ).count()
 
         if completed_count >= quiz.condition.max_attempts:
-            return None, f"Maximum attempts reached ({quiz.condition.max_attempts} attempts allowed).", 400
+            return None, f"คุณทำแบบทดสอบนี้ครบ {quiz.condition.max_attempts} ครั้งแล้ว ไม่สามารถเริ่มทำใหม่ได้", 400
 
     # หากมี Attempt ที่ค้างอยู่ (in_progress) ให้ส่งคืน attempt เดิมทันที (หากยังไม่หมดเวลา)
     existing_in_progress = QuizAttempt.query.filter_by(
@@ -135,7 +158,7 @@ def start_quiz_attempt(quiz_id: uuid.UUID, user_id: uuid.UUID) -> tuple[dict | N
                 ).count()
 
                 if completed_count >= quiz.condition.max_attempts:
-                    return None, f"Maximum attempts reached ({quiz.condition.max_attempts} attempts allowed).", 400
+                    return None, f"คุณทำแบบทดสอบนี้ครบ {quiz.condition.max_attempts} ครั้งแล้ว ไม่สามารถเริ่มทำใหม่ได้", 400
         else:
             return existing_in_progress.to_dict(), "Resumed active quiz attempt.", 200
 
@@ -153,7 +176,7 @@ def start_quiz_attempt(quiz_id: uuid.UUID, user_id: uuid.UUID) -> tuple[dict | N
         return new_attempt.to_dict(), "Quiz attempt started successfully.", 201
     except Exception:
         db.session.rollback()
-        return None, "Failed to start quiz attempt.", 500
+        return None, "เริ่มทำแบบทดสอบไม่สำเร็จ กรุณาลองใหม่อีกครั้ง", 500
 
 
 def submit_quiz_attempt(
@@ -171,7 +194,7 @@ def submit_quiz_attempt(
     """
     quiz = db.session.get(Quiz, quiz_id)
     if not quiz:
-        return None, "Quiz not found.", 404
+        return None, "ไม่พบแบบทดสอบนี้ อาจถูกลบไปแล้ว", 404
 
     user = db.session.get(User, user_id)
     if not user:
@@ -187,7 +210,7 @@ def submit_quiz_attempt(
     # ตรวจสอบ Attempt ID (Mandatory: ป้องกัน Race Condition และ Implicit Attempt Creation)
     raw_attempt_id = payload.get("attempt_id")
     if not raw_attempt_id:
-        return None, "Missing attempt_id. An active quiz attempt ID is required to submit.", 400
+        return None, "ไม่พบรอบการทำแบบทดสอบ กรุณาเริ่มทำแบบทดสอบใหม่", 400
 
     try:
         att_uuid = uuid.UUID(str(raw_attempt_id))
@@ -212,11 +235,11 @@ def submit_quiz_attempt(
 
     # ป้องกัน Duplicate Submission (UAT-QUIZ-016 & Fix A) ตรวจสอบหลังได้รับ Row Lock
     if attempt.status in ["completed", "submitted"]:
-        return None, "This attempt has already been submitted.", 409
+        return None, "ส่งคำตอบรอบนี้ไปแล้ว ไม่สามารถส่งซ้ำได้", 409
 
     # ป้องกันการส่งคำตอบของเซสชันที่หมดเวลา (Expired Attempt)
     if attempt.status in ["expired", "time_expired"]:
-        return None, "This quiz attempt has expired and cannot be submitted.", 400
+        return None, "รอบการทำแบบทดสอบนี้หมดเวลาแล้ว ไม่สามารถส่งคำตอบได้", 400
 
     # =================================================================
     # Server-Side Time Limit Enforcement (Single Source of Truth)
@@ -237,7 +260,7 @@ def submit_quiz_attempt(
             db.session.commit()
         except Exception:
             db.session.rollback()
-        return None, "Time limit exceeded for this quiz attempt.", 400
+        return None, "หมดเวลาทำแบบทดสอบแล้ว ระบบไม่รับคำตอบที่ส่งหลังหมดเวลา", 400
 
     # ดึงรายการคำถามทั้งหมดของ Quiz เรียงตาม order_no
     quiz_questions = (
@@ -247,7 +270,7 @@ def submit_quiz_attempt(
     )
 
     if not quiz_questions:
-        return None, "This quiz currently has no questions.", 400
+        return None, "แบบทดสอบนี้ยังไม่มีคำถาม กรุณาติดต่อผู้สอน", 400
 
     quiz_question_ids = {str(qq.question_id): qq.question for qq in quiz_questions}
 
@@ -334,6 +357,10 @@ def submit_quiz_attempt(
         elif q_type == "ordering":
             is_correct, earned_score, saved_text, saved_option_id, eval_err = (
                 evaluate_ordering(q_obj, user_ans, q_weight)
+            )
+        elif q_type == "short_answer":
+            is_correct, earned_score, saved_text, saved_option_id, eval_err = (
+                evaluate_short_answer(q_obj, user_ans, q_weight)
             )
         else:
             is_correct, earned_score, saved_text, saved_option_id, eval_err = (
@@ -464,22 +491,19 @@ def submit_quiz_attempt(
                     else:
                         unlocked_skill_names.append(sk_name)
 
+                # Phase 2 (I-01): สอบผ่านไม่ถือว่าเรียนจบบท
+                # บทจะ "เรียนจบแล้ว" เฉพาะเมื่อผู้เรียนกดปุ่มเรียนจบแล้ว ที่นี่แค่บันทึกว่าเริ่มเรียนบทนี้แล้ว
                 if quiz.lesson_id:
                     l_prog = LessonProgress.query.filter_by(
                         user_id=user_id,
                         lesson_id=quiz.lesson_id
                     ).first()
                     if not l_prog:
-                        l_prog = LessonProgress(
+                        db.session.add(LessonProgress(
                             user_id=user_id,
                             lesson_id=quiz.lesson_id,
-                            status="completed",
-                            completed_at=now_time
-                        )
-                        db.session.add(l_prog)
-                    else:
-                        l_prog.status = "completed"
-                        l_prog.completed_at = now_time
+                            status="in_progress",
+                        ))
                     db.session.flush()
 
                 # Dynamic Course Progress Calculation (Dual-Pointer: direct course_id or via lesson -> chapter -> course)
@@ -613,6 +637,8 @@ def submit_quiz_attempt(
                 correct_display = pairs
             elif q_type == "ordering":
                 correct_display = [opt.option_text for opt in options]
+            elif q_type == "short_answer":
+                correct_display = [opt.option_text for opt in options if opt.is_correct]
 
             reviews.append({
                 "question_id": q_id,
@@ -620,6 +646,9 @@ def submit_quiz_attempt(
                 "question_type": q_type,
                 "scenario": getattr(q_obj, "scenario", None),
                 "image_url": q_obj.image_url,
+                "video_url": getattr(q_obj, "video_url", None),
+                "code_snippet": getattr(q_obj, "code_snippet", None),
+                "code_language": getattr(q_obj, "code_language", None),
                 "user_answer": q_eval["user_answer"],
                 "correct_answer": correct_display,
                 "is_correct": q_eval["is_correct"],
@@ -682,7 +711,7 @@ def submit_quiz_attempt(
 
     except IntegrityError:
         db.session.rollback()
-        return None, "This attempt has already been submitted.", 409
+        return None, "ส่งคำตอบรอบนี้ไปแล้ว ไม่สามารถส่งซ้ำได้", 409
     except Exception as e:
         db.session.rollback()
         return None, _internal_error_message(e), 500
@@ -700,7 +729,7 @@ def get_quiz_result_for_user(
     """
     quiz = db.session.get(Quiz, quiz_id)
     if not quiz:
-        return None, "Quiz not found.", 404
+        return None, "ไม่พบแบบทดสอบนี้ อาจถูกลบไปแล้ว", 404
 
     user = db.session.get(User, user_id)
     if not user:
@@ -758,7 +787,7 @@ def get_quiz_result_for_user(
         )
 
         if not latest_attempt:
-            return None, "No completed quiz attempt found for this user.", 404
+            return None, "ยังไม่มีผลการทำแบบทดสอบนี้", 404
 
         result = latest_attempt.result
         if not result:
@@ -810,7 +839,7 @@ def get_quiz_answer_review(
     """
     quiz = db.session.get(Quiz, quiz_id)
     if not quiz:
-        return None, "Quiz not found.", 404
+        return None, "ไม่พบแบบทดสอบนี้ อาจถูกลบไปแล้ว", 404
 
     user = db.session.get(User, user_id)
     if not user:
@@ -827,7 +856,7 @@ def get_quiz_answer_review(
         )
 
     if not attempt:
-        return None, "No completed quiz attempt found for this user. Please submit the quiz before requesting answer review.", 404
+        return None, "ยังไม่มีผลการทำแบบทดสอบนี้ กรุณาส่งคำตอบก่อนดูเฉลย", 404
 
     # ตรวจสอบสิทธิ์ Ownership
     is_owner = str(attempt.user_id) == str(user_id)
@@ -846,7 +875,7 @@ def get_quiz_answer_review(
 
     # ป้องกันการเปิดเฉลยก่อนส่งข้อสอบ
     if attempt.status not in ["completed", "submitted"]:
-        return None, "Answer review is only available after submitting the quiz.", 400
+        return None, "ดูเฉลยได้หลังจากส่งคำตอบแล้วเท่านั้น", 400
 
     answers = QuizAnswer.query.filter_by(attempt_id=attempt.attempt_id).all()
     answers_by_qid = {str(ans.question_id): ans for ans in answers}
@@ -910,6 +939,8 @@ def get_quiz_answer_review(
             correct_answer_display = pairs
         elif q_type == "ordering":
             correct_answer_display = [opt.option_text for opt in options]
+        elif q_type == "short_answer":
+            correct_answer_display = [opt.option_text for opt in options if opt.is_correct]
 
         reviews.append({
             "question_id": q_id_str,
@@ -918,6 +949,9 @@ def get_quiz_answer_review(
             "question_type": q_type,
             "scenario": getattr(q_obj, "scenario", None),
             "image_url": q_obj.image_url,
+            "video_url": getattr(q_obj, "video_url", None),
+            "code_snippet": getattr(q_obj, "code_snippet", None),
+            "code_language": getattr(q_obj, "code_language", None),
             "user_answer": user_answer_text,
             "correct_answer": correct_answer_display,
             "is_correct": is_correct,
@@ -961,7 +995,7 @@ def get_quiz_details_for_student(quiz_id: uuid.UUID, user_id: uuid.UUID) -> tupl
     """
     quiz = db.session.get(Quiz, quiz_id)
     if not quiz:
-        return None, "Quiz not found.", 404
+        return None, "ไม่พบแบบทดสอบนี้ อาจถูกลบไปแล้ว", 404
 
     user = db.session.get(User, user_id)
     if not user:
@@ -1025,6 +1059,9 @@ def get_quiz_details_for_student(quiz_id: uuid.UUID, user_id: uuid.UUID) -> tupl
                     "image_url": opt.image_url,
                     # จงใจไม่ส่ง order_no และ is_correct เพื่อป้องกันข้อสอบรั่วไหล
                 })
+        elif q_type == "short_answer":
+            # คำถามแบบข้อความ: ตัวเลือกคือคำตอบที่ถูก ห้ามส่งให้ผู้เรียนเด็ดขาด
+            pass
         elif q_type in ["simulation", "architecture_builder"]:
             # กรองตัวเลือกไม่ส่ง rule/answer spec ภายในที่เป็นเฉลยข้อสอบออกไป
             for opt in raw_options:
@@ -1054,6 +1091,9 @@ def get_quiz_details_for_student(quiz_id: uuid.UUID, user_id: uuid.UUID) -> tupl
             "question_text": q_obj.question_text,
             "question_type": q_type,
             "image_url": q_obj.image_url,
+            "video_url": getattr(q_obj, "video_url", None),
+            "code_snippet": getattr(q_obj, "code_snippet", None),
+            "code_language": getattr(q_obj, "code_language", None),
             "points": float(q_obj.points) if getattr(q_obj, "points", None) is not None else 1.0,
             "scenario": getattr(q_obj, "scenario", None),
             "difficulty": getattr(q_obj, "difficulty", None),

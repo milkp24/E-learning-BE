@@ -9,6 +9,56 @@ from app.models.gamification import Mission, MissionProgress
 from app.models.progress import LearningProgress
 from app.models.admin import AuditLog
 from app.models.security import RefreshToken, TokenBlocklist
+from app.models.exercise import Exercise
+from app.services.audit_log_service import ACTION_LABELS
+
+
+STAFF_ROLE_NAMES = ("super_admin", "admin", "instructor")
+ROLE_PRIORITY = ("super_admin", "admin", "instructor", "student")
+
+
+def _primary_role_counts() -> dict:
+    """ข้อ 11: นับผู้ใช้ตามบทบาทหลัก (สูงสุด) คนละ 1 ครั้ง ผลรวมเท่ากับจำนวนผู้ใช้ทั้งหมดเสมอ
+
+    ลำดับ: super_admin > admin > instructor > student > none (ไม่มีบทบาท)
+    ใช้ตรรกะเดียวกับ roleId ใน /admin/staff ตัวเลขทุกหน้าจึงตรงกัน
+    """
+    from app.models.role import UserRole
+    held: dict = {}
+    rows = db.session.query(UserRole.user_id, Role.role_name).join(Role, Role.role_id == UserRole.role_id).all()
+    for user_id, role_name in rows:
+        held.setdefault(user_id, set()).add(role_name)
+
+    counts = {r: 0 for r in ROLE_PRIORITY}
+    counts["none"] = 0
+    for (user_id,) in db.session.query(User.user_id).all():
+        roles = held.get(user_id, set())
+        primary = next((r for r in ROLE_PRIORITY if r in roles), "none")
+        counts[primary] += 1
+    return counts
+
+
+def _instructor_stats() -> dict:
+    """สถิติผู้สอนตามบทบาทหลัก (บัญชีที่บทบาทสูงสุดคือ instructor) ตรงกับการ์ดผู้ใช้และหน้าเจ้าหน้าที่"""
+    q = User.query.filter(
+        User.roles.any(Role.role_name == "instructor"),
+        ~User.roles.any(Role.role_name.in_(["admin", "super_admin"])),
+    )
+    total = q.count()
+    active = q.filter(User.status == "active").count()
+    owner_ids = db.session.query(Classroom.instructor_id).filter(Classroom.instructor_id.isnot(None))
+    with_courses = q.filter(User.user_id.in_(owner_ids)).count()
+    return {"total": total, "active": active, "with_courses": with_courses}
+
+
+def _course_status_counts() -> dict:
+    """จำนวนคอร์สตามสถานะ (draft / pending / active / archived) รวมกันเท่ากับคอร์สทั้งหมดเสมอ"""
+    rows = db.session.query(Classroom.status, func.count(Classroom.classroom_id)).group_by(Classroom.status).all()
+    counts = {"draft": 0, "pending": 0, "active": 0, "archived": 0}
+    for status, n in rows:
+        key = "archived" if status in ("archived", "inactive") else status
+        counts[key] = counts.get(key, 0) + int(n)
+    return counts
 
 
 class AnalyticsServiceError(Exception):
@@ -34,13 +84,23 @@ class AnalyticsService:
         instructors_count = User.query.filter(User.roles.any(Role.role_name == "instructor")).count()
         admins_count = User.query.filter(User.roles.any(Role.role_name == "admin")).count()
         super_admins_count = User.query.filter(User.roles.any(Role.role_name == "super_admin")).count()
+        # ข้อ 11: นับผู้ดูแลระบบแบบไม่ซ้ำคน (บัญชีที่เป็นทั้ง admin และ super_admin นับ 1 ครั้ง)
+        staff_admins_count = User.query.filter(
+            User.roles.any(Role.role_name.in_(["admin", "super_admin"]))
+        ).count()
+        # ข้อ 11: จำนวนตามบทบาทหลัก และจำนวนเจ้าหน้าที่ (นิยามเดียวกับหน้าจัดการเจ้าหน้าที่)
+        primary_counts = _primary_role_counts()
+        staff_count = sum(primary_counts[r] for r in STAFF_ROLE_NAMES)
         active_accounts = User.query.filter_by(status="active").count()
         inactive_accounts = User.query.filter(User.status != "active").count()
 
         total_courses = Classroom.query.count()
-        published_courses = Classroom.query.filter_by(status="active").count()
-        draft_courses = Classroom.query.filter_by(status="draft").count()
-        archived_courses = Classroom.query.filter(Classroom.status.in_(["inactive", "archived"])).count()
+        course_counts = _course_status_counts()
+        published_courses = course_counts["active"]
+        draft_courses = course_counts["draft"]
+        pending_courses = course_counts["pending"]
+        archived_courses = course_counts["archived"]
+        total_exercises = Exercise.query.count()
 
         total_lessons = Lesson.query.count()
         total_quizzes = Quiz.query.count()
@@ -48,14 +108,14 @@ class AnalyticsService:
         course_enrollments = ClassroomMember.query.count()
         learning_progress_count = LearningProgress.query.count()
 
-        # Active instructors and instructors with courses
-        active_instructors = User.query.filter(
-            User.roles.any(Role.role_name == "instructor"),
-            User.status == "active"
-        ).count()
-        instructors_with_courses = db.session.query(func.count(func.distinct(Classroom.instructor_id))).filter(
-            Classroom.instructor_id.isnot(None)
-        ).scalar() or 0
+        # ผู้สอนตามบทบาทหลัก (นิยามเดียวกับการ์ดผู้ใช้ ตัวเลขทุกส่วนจึงตรงกัน)
+        instructor_stats = _instructor_stats()
+        active_instructors = instructor_stats["active"]
+        instructors_with_courses = instructor_stats["with_courses"]
+
+        # สถิติกิจกรรมการเรียนรู้จากข้อมูลจริง (LessonProgress / QuizAttempt / ExerciseAttempt)
+        from app.services.reports_service import ReportsService
+        learning_activity = ReportsService.learning_summary()
 
         # Recent activities from real AuditLog
         recent_logs = AuditLog.query.order_by(AuditLog.created_at.desc()).limit(10).all()
@@ -64,7 +124,7 @@ class AnalyticsService:
             user_actor = log.actor.email if log.actor else "System"
             recent_activities.append({
                 "id": str(log.log_id),
-                "title": f"{log.action} - {log.entity_type or 'system'}",
+                "title": ACTION_LABELS.get(log.action, log.action),
                 "description": f"เป้าหมาย: {_describe_audit_target(log)} โดย {user_actor}",
                 "timestamp": log.created_at.strftime("%d/%m/%Y %H:%M:%S") if log.created_at else "",
                 "action": log.action,
@@ -82,6 +142,9 @@ class AnalyticsService:
             "instructorsCount": instructors_count,
             "adminsCount": admins_count,
             "superAdminsCount": super_admins_count,
+            "staffAdminsCount": staff_admins_count,
+            "staffCount": staff_count,
+            "usersByPrimaryRole": primary_counts,
             "activeAccounts": active_accounts,
             "inactiveAccounts": inactive_accounts,
             "recentRegistrations7d": recent_registrations_7d,
@@ -89,15 +152,18 @@ class AnalyticsService:
             "totalCourses": total_courses,
             "publishedCourses": published_courses,
             "draftCourses": draft_courses,
+            "pendingCourses": pending_courses,
             "archivedCourses": archived_courses,
+            "totalExercises": total_exercises,
             "totalLessons": total_lessons,
             "totalQuizzes": total_quizzes,
             "totalMissions": total_missions,
             "courseEnrollments": course_enrollments,
             "learningProgressCount": learning_progress_count,
-            "totalInstructors": instructors_count,
+            "totalInstructors": instructor_stats["total"],
             "activeInstructors": active_instructors,
             "instructorsWithCourses": instructors_with_courses,
+            "learningActivity": learning_activity,
             "recentActivities": recent_activities,
             "securityStats": {
                 "activeRefreshTokens": active_refresh_tokens,
@@ -120,13 +186,18 @@ class AnalyticsService:
         students_count = User.query.filter(User.roles.any(Role.role_name == "student")).count()
         instructors_count = User.query.filter(User.roles.any(Role.role_name == "instructor")).count()
         admins_count = User.query.filter(User.roles.any(Role.role_name == "admin")).count()
+        primary_counts = _primary_role_counts()
+        staff_count = sum(primary_counts[r] for r in STAFF_ROLE_NAMES)
         active_accounts = User.query.filter_by(status="active").count()
         inactive_accounts = User.query.filter(User.status != "active").count()
 
         total_courses = Classroom.query.count()
-        published_courses = Classroom.query.filter_by(status="active").count()
-        draft_courses = Classroom.query.filter_by(status="draft").count()
-        archived_courses = Classroom.query.filter(Classroom.status.in_(["inactive", "archived"])).count()
+        course_counts = _course_status_counts()
+        published_courses = course_counts["active"]
+        draft_courses = course_counts["draft"]
+        pending_courses = course_counts["pending"]
+        archived_courses = course_counts["archived"]
+        total_exercises = Exercise.query.count()
 
         total_lessons = Lesson.query.count()
         total_quizzes = Quiz.query.count()
@@ -138,12 +209,16 @@ class AnalyticsService:
             "studentsCount": students_count,
             "instructorsCount": instructors_count,
             "adminsCount": admins_count,
+            "staffCount": staff_count,
+            "usersByPrimaryRole": primary_counts,
             "activeAccounts": active_accounts,
             "inactiveAccounts": inactive_accounts,
             "totalCourses": total_courses,
             "publishedCourses": published_courses,
             "draftCourses": draft_courses,
+            "pendingCourses": pending_courses,
             "archivedCourses": archived_courses,
+            "totalExercises": total_exercises,
             "totalLessons": total_lessons,
             "totalQuizzes": total_quizzes,
             "totalMissions": total_missions,

@@ -22,7 +22,7 @@ from app.services.quiz_service import (
 
 # =====================================================================
 # quizzes.py: HTTP Presentation Layer สำหรับระบบแบบทดสอบและข้อสอบ (Module 8.2 & 8.4)
-# สถาปัตยกรรม RESTful API พร้อม Alias (/quizzes, /quiz, /exams, /exam)
+# สถาปัตยกรรม RESTful API: ใช้เส้นทาง /quizzes ชุดเดียว (ยุบ alias /quiz, /exam, /exams ออกใน Phase 2 ข้อ 23)
 # ตามมาตรฐาน Route -> Service -> Model -> PostgreSQL (Phase 5D)
 # =====================================================================
 
@@ -42,9 +42,6 @@ def parse_uuid(id_str: str, entity_name: str = "ID") -> tuple[uuid.UUID | None, 
 # =====================================================================
 
 @quizzes_bp.route("/quizzes/<quiz_id>", methods=["GET"])
-@quizzes_bp.route("/quiz/<quiz_id>", methods=["GET"])
-@quizzes_bp.route("/exams/<quiz_id>", methods=["GET"])
-@quizzes_bp.route("/exam/<quiz_id>", methods=["GET"])
 @jwt_required()
 def get_quiz_for_taking(quiz_id):
     """
@@ -76,9 +73,6 @@ def get_quiz_for_taking(quiz_id):
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>/attempts", methods=["GET"])
-@quizzes_bp.route("/quiz/<quiz_id>/attempts", methods=["GET"])
-@quizzes_bp.route("/exams/<quiz_id>/attempts", methods=["GET"])
-@quizzes_bp.route("/exam/<quiz_id>/attempts", methods=["GET"])
 @jwt_required()
 def list_quiz_attempts_endpoint(quiz_id):
     """
@@ -102,9 +96,6 @@ def list_quiz_attempts_endpoint(quiz_id):
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>/attempts", methods=["POST"])
-@quizzes_bp.route("/quiz/<quiz_id>/start", methods=["POST"])
-@quizzes_bp.route("/exams/<quiz_id>/attempts", methods=["POST"])
-@quizzes_bp.route("/exam/<quiz_id>/start", methods=["POST"])
 @jwt_required()
 def start_attempt_endpoint(quiz_id):
     """
@@ -121,15 +112,25 @@ def start_attempt_endpoint(quiz_id):
 
     data, msg, status_code = start_quiz_attempt(q_uuid, user.user_id)
     if not data:
-        return jsonify({"error": "Error" if status_code >= 500 else "Validation Error", "message": msg}), status_code
+        body = {"error": "Error" if status_code >= 500 else "Validation Error", "message": msg}
+        # รหัสให้หน้าเว็บตัดสินใจได้โดยไม่ต้องเทียบข้อความ (400 จากการเริ่มทำมีกรณีเดียวคือครบจำนวนครั้ง)
+        if status_code == 400:
+            body["code"] = "MAX_ATTEMPTS_REACHED"
+        elif status_code == 403:
+            if "ล็อก" in msg:
+                body["code"] = "QUIZ_LOCKED"
+            elif "ยังไม่เปิด" in msg:
+                body["code"] = "QUIZ_NOT_OPEN"
+            elif "ปิดแล้ว" in msg:
+                body["code"] = "QUIZ_CLOSED"
+            else:
+                body["code"] = "NOT_ENROLLED"
+        return jsonify(body), status_code
 
     return jsonify({"message": msg, "attempt": data}), status_code
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>/submit", methods=["POST"])
-@quizzes_bp.route("/quiz/<quiz_id>/submit", methods=["POST"])
-@quizzes_bp.route("/exams/<quiz_id>/submit", methods=["POST"])
-@quizzes_bp.route("/exam/<quiz_id>/submit", methods=["POST"])
 @jwt_required()
 def submit_quiz_endpoint(quiz_id):
     """
@@ -159,9 +160,6 @@ def submit_quiz_endpoint(quiz_id):
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>/result", methods=["GET"])
-@quizzes_bp.route("/quiz/<quiz_id>/result", methods=["GET"])
-@quizzes_bp.route("/exams/<quiz_id>/result", methods=["GET"])
-@quizzes_bp.route("/exam/<quiz_id>/result", methods=["GET"])
 @jwt_required()
 def get_latest_quiz_result_endpoint(quiz_id):
     """
@@ -189,10 +187,19 @@ def get_latest_quiz_result_endpoint(quiz_id):
     return jsonify(data), status_code
 
 
+@quizzes_bp.route("/quizzes/<quiz_id>/report", methods=["GET"])
+@roles_required("instructor", "admin")
+def quiz_report_endpoint(quiz_id):
+    """หน้าผลการทดสอบ: ภาพรวม, สรุปรายบุคคล, สถิติรายข้อ (ผู้สอนเจ้าของคอร์สและผู้ดูแล)"""
+    from app.services.quiz.report import quiz_report
+    user = get_current_user()
+    data, msg, status_code = quiz_report(quiz_id, user)
+    if data is None:
+        return jsonify({"error": "Error", "message": msg}), status_code
+    return jsonify(data), 200
+
+
 @quizzes_bp.route("/quizzes/<quiz_id>/attempts/<attempt_id>", methods=["GET"])
-@quizzes_bp.route("/quiz/<quiz_id>/attempt/<attempt_id>", methods=["GET"])
-@quizzes_bp.route("/exams/<quiz_id>/attempts/<attempt_id>", methods=["GET"])
-@quizzes_bp.route("/exam/<quiz_id>/attempt/<attempt_id>", methods=["GET"])
 @jwt_required()
 def get_attempt_result_endpoint(quiz_id, attempt_id):
     """
@@ -218,9 +225,6 @@ def get_attempt_result_endpoint(quiz_id, attempt_id):
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>/attempts/<attempt_id>/review", methods=["GET"])
-@quizzes_bp.route("/quiz/<quiz_id>/attempt/<attempt_id>/review", methods=["GET"])
-@quizzes_bp.route("/exams/<quiz_id>/attempts/<attempt_id>/review", methods=["GET"])
-@quizzes_bp.route("/exam/<quiz_id>/attempt/<attempt_id>/review", methods=["GET"])
 @jwt_required()
 def get_attempt_answer_review_endpoint(quiz_id, attempt_id):
     """
@@ -249,9 +253,6 @@ def get_attempt_answer_review_endpoint(quiz_id, attempt_id):
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>/answer-review", methods=["GET"])
-@quizzes_bp.route("/quiz/<quiz_id>/answer-review", methods=["GET"])
-@quizzes_bp.route("/exams/<quiz_id>/answer-review", methods=["GET"])
-@quizzes_bp.route("/exam/<quiz_id>/answer-review", methods=["GET"])
 @jwt_required()
 def get_answer_review_convenience_endpoint(quiz_id):
     """
@@ -287,7 +288,6 @@ def get_answer_review_convenience_endpoint(quiz_id):
 # =====================================================================
 
 @quizzes_bp.route("/quizzes", methods=["GET"])
-@quizzes_bp.route("/exams", methods=["GET"])
 @jwt_required()
 def list_quizzes():
     """
@@ -331,7 +331,6 @@ def list_classroom_quizzes(classroom_id):
 
 
 @quizzes_bp.route("/quizzes", methods=["POST"])
-@quizzes_bp.route("/exams", methods=["POST"])
 @quizzes_bp.route("/classrooms/<classroom_id>/quizzes", methods=["POST"])
 @roles_required("instructor", "admin", "super_admin")
 def create_quiz(classroom_id=None):
@@ -373,8 +372,6 @@ def create_quiz(classroom_id=None):
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>", methods=["PUT"])
-@quizzes_bp.route("/exams/<quiz_id>", methods=["PUT"])
-@quizzes_bp.route("/quiz/<quiz_id>", methods=["PUT"])
 @roles_required("instructor", "admin", "super_admin")
 def update_quiz_endpoint(quiz_id):
     """แก้ไขข้อมูลแบบทดสอบ เกณฑ์คะแนนผ่าน และจำนวนครั้งที่ทำได้"""
@@ -400,8 +397,6 @@ def update_quiz_endpoint(quiz_id):
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>", methods=["DELETE"])
-@quizzes_bp.route("/exams/<quiz_id>", methods=["DELETE"])
-@quizzes_bp.route("/quiz/<quiz_id>", methods=["DELETE"])
 @roles_required("instructor", "admin", "super_admin")
 def delete_quiz_endpoint(quiz_id):
     """ลบแบบทดสอบ"""
@@ -422,7 +417,6 @@ def delete_quiz_endpoint(quiz_id):
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>/questions", methods=["POST"])
-@quizzes_bp.route("/exams/<quiz_id>/questions", methods=["POST"])
 @roles_required("instructor", "admin", "super_admin")
 def add_question_to_quiz(quiz_id):
     """
@@ -451,7 +445,6 @@ def add_question_to_quiz(quiz_id):
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>/questions/<question_id>", methods=["PUT"])
-@quizzes_bp.route("/exams/<quiz_id>/questions/<question_id>", methods=["PUT"])
 @roles_required("instructor", "admin", "super_admin")
 def update_question_endpoint(quiz_id, question_id):
     """แก้ไขคำถาม ตัวเลือก เฉลย และคะแนนของข้อคำถาม"""
@@ -480,7 +473,6 @@ def update_question_endpoint(quiz_id, question_id):
 
 
 @quizzes_bp.route("/quizzes/<quiz_id>/questions/<question_id>", methods=["DELETE"])
-@quizzes_bp.route("/exams/<quiz_id>/questions/<question_id>", methods=["DELETE"])
 @roles_required("instructor", "admin", "super_admin")
 def delete_question_endpoint(quiz_id, question_id):
     """ลบข้อคำถามออกจากแบบทดสอบ"""

@@ -7,6 +7,7 @@ from app.models.exercise import Exercise, ExerciseAttempt
 from app.models.classroom import Lesson, Classroom
 from app.models.gamification import UserXP, UserLevel, Level, Mission, MissionProgress
 from app.models.progress import LessonProgress, LearningActivity
+from app.services.audit_helper import record_audit
 from app.models.user import User
 from app.services.classroom_service import ClassroomService
 
@@ -140,7 +141,7 @@ class ExerciseService:
             raise ExerciseServiceError("ข้อมูลกิจกรรมไม่ถูกต้อง", 400)
 
         act_type = str(item.get("type", "")).strip().lower()
-        allowed_types = ["fill_code", "debug_code", "mission"]
+        allowed_types = ["fill_code", "debug_code", "mission", "matching", "ordering"]
         if act_type not in allowed_types:
             raise ExerciseServiceError(f"ประเภทกิจกรรมไม่ถูกต้อง รองรับเฉพาะ: {', '.join(allowed_types)}", 400)
 
@@ -191,6 +192,37 @@ class ExerciseService:
         elif act_type == "mission":
             validated["mission_type"] = str(item.get("mission_type") or "project").strip()
             validated["requirements"] = item.get("requirements") or []
+            # เป้าหมายภารกิจที่กรอกในหน้าสร้าง (เดิมไม่ถูกบันทึก)
+            validated["goal"] = str(item.get("goal") or "").strip()[:500]
+
+        elif act_type == "matching":
+            # Phase 2 ข้อ 4 (UAT-043): จับคู่ [{left, right}] อย่างน้อย 2 คู่ ฝั่งซ้ายห้ามซ้ำ
+            pairs = []
+            for p in (item.get("pairs") or []):
+                if not isinstance(p, dict):
+                    continue
+                left = str(p.get("left") or "").strip()
+                right = str(p.get("right") or "").strip()
+                if left and right:
+                    pairs.append({"left": left[:300], "right": right[:300]})
+            if len(pairs) < 2:
+                raise ExerciseServiceError("กิจกรรมจับคู่ต้องมีอย่างน้อย 2 คู่ และกรอกทั้งสองฝั่ง", 400)
+            if len({p["left"].casefold() for p in pairs}) != len(pairs):
+                raise ExerciseServiceError("รายการฝั่งซ้ายของกิจกรรมจับคู่ห้ามซ้ำกัน", 400)
+            if len(pairs) > 20:
+                raise ExerciseServiceError("กิจกรรมจับคู่มีได้ไม่เกิน 20 คู่", 400)
+            validated["pairs"] = pairs
+
+        elif act_type == "ordering":
+            # Phase 2 ข้อ 4 (UAT-044): รายการเรียงตามลำดับที่ถูกต้อง อย่างน้อย 2 รายการ ห้ามซ้ำ
+            items = [str(x).strip()[:300] for x in (item.get("items") or []) if str(x or "").strip()]
+            if len(items) < 2:
+                raise ExerciseServiceError("กิจกรรมเรียงลำดับต้องมีอย่างน้อย 2 รายการ", 400)
+            if len({x.casefold() for x in items}) != len(items):
+                raise ExerciseServiceError("รายการในกิจกรรมเรียงลำดับห้ามซ้ำกัน", 400)
+            if len(items) > 20:
+                raise ExerciseServiceError("กิจกรรมเรียงลำดับมีได้ไม่เกิน 20 รายการ", 400)
+            validated["items"] = items
 
         return validated
 
@@ -282,12 +314,43 @@ class ExerciseService:
             clean_act = dict(act)
             clean_act.pop("correct_answer", None)
             clean_act.pop("correct_code", None)
+            # จับคู่: ส่งฝั่งซ้ายตามลำดับเดิม ฝั่งขวาเรียงตามตัวอักษร (ไม่บอกคู่ที่ถูก)
+            if clean_act.get("type") == "matching":
+                pairs = clean_act.pop("pairs", None) or []
+                clean_act["left_items"] = [p.get("left") for p in pairs]
+                clean_act["right_items"] = sorted({p.get("right") for p in pairs}, key=lambda x: str(x).casefold())
+            # เรียงลำดับ: ส่งรายการแบบเรียงตามตัวอักษร (ไม่บอกลำดับที่ถูก)
+            if clean_act.get("type") == "ordering":
+                items = clean_act.pop("items", None) or []
+                clean_act["shuffled_items"] = sorted(items, key=lambda x: str(x).casefold())
             cleaned.append(clean_act)
         data["activities_data"] = cleaned
         return data
 
+    @staticmethod
+    def _attempt_stats(exercise_ids: list) -> dict:
+        """{exercise_id: {submissions, learners, passed, failed}} ผ่าน = ครั้งที่ดีที่สุดได้ >= 50% (เกณฑ์เดียวกับตอนส่ง)"""
+        if not exercise_ids:
+            return {}
+        totals = {e.exercise_id: float(e.total_score or 0) for e in Exercise.query.filter(Exercise.exercise_id.in_(exercise_ids))}
+        best = {}
+        subs = {}
+        for a in ExerciseAttempt.query.filter(ExerciseAttempt.exercise_id.in_(exercise_ids),
+                                              ExerciseAttempt.status.in_(["completed", "expired"])):
+            subs[a.exercise_id] = subs.get(a.exercise_id, 0) + 1
+            total = totals.get(a.exercise_id) or 0
+            pct = (float(a.score or 0) / total * 100) if total > 0 else 100.0
+            passed = pct >= 50.0 and a.status == "completed"
+            key = (a.exercise_id, a.user_id)
+            best[key] = best.get(key, False) or passed
+        out = {eid: {"submissions": subs.get(eid, 0), "learners": 0, "passed": 0, "failed": 0} for eid in exercise_ids}
+        for (eid, _uid), passed in best.items():
+            out[eid]["learners"] += 1
+            out[eid]["passed" if passed else "failed"] += 1
+        return out
+
     @classmethod
-    def list_exercises(cls, lesson_id: str | None = None, classroom_id: str | None = None, user: User | None = None) -> list:
+    def list_exercises(cls, lesson_id: str | None = None, classroom_id: str | None = None, user: User | None = None, manage_only: bool = False) -> list:
         """Query exercises filtered by lesson or classroom.
         ข้อ 14: ผู้จัดการ (Admin หรืออาจารย์เจ้าของคอร์ส) เห็นทุกสถานะพร้อมเฉลย
         คนอื่น (Guest, ผู้เรียน, อาจารย์ที่ไม่ใช่เจ้าของ) เห็นเฉพาะแบบฝึกหัดที่ published
@@ -308,9 +371,22 @@ class ExerciseService:
                 return []
 
         results = []
-        for ex in query.order_by(Exercise.created_at.desc()).all():
+        rows = query.order_by(Exercise.created_at.desc()).all()
+        managed_ids = [ex.exercise_id for ex in rows if cls.check_manage_permission(ex, user)]
+        stats = cls._attempt_stats(managed_ids)
+        for ex in rows:
             if cls.check_manage_permission(ex, user):
-                results.append(ex.to_dict())
+                d = ex.to_dict()
+                classroom = cls.get_exercise_classroom(ex)
+                # Phase 2 (หน้าจัดการแบบฝึกหัด 1.1): ชื่อคอร์ส/บท และสรุปผู้ทำ/ผ่าน/ไม่ผ่าน
+                d["lesson_title"] = ex.lesson.title if ex.lesson else None
+                d["lesson_sequence_no"] = ex.lesson.sequence_no if ex.lesson else None
+                d["course_id"] = str(classroom.classroom_id) if classroom else None
+                d["course_title"] = classroom.title if classroom else None
+                d["stats"] = stats.get(ex.exercise_id, {"submissions": 0, "learners": 0, "passed": 0, "failed": 0})
+                results.append(d)
+                continue
+            if manage_only:
                 continue
             if ex.status != "published":
                 continue
@@ -415,6 +491,8 @@ class ExerciseService:
         )
 
         db.session.add(exercise)
+        db.session.flush()  # ให้ได้ exercise_id ก่อนบันทึก Audit Log
+        record_audit(user, "EXERCISE_CREATED", "exercise", exercise.exercise_id, {"title": exercise.title, "lesson_id": str(exercise.lesson_id)})
         db.session.commit()
         return exercise.to_dict()
 
@@ -460,6 +538,7 @@ class ExerciseService:
             exercise.checklists_data = [cls.validate_checklist_item(ch) for ch in data["checklists_data"]]
 
         exercise.updated_at = datetime.now(timezone.utc)
+        record_audit(user, "EXERCISE_UPDATED", "exercise", exercise.exercise_id, {"title": exercise.title, "fields": sorted(k for k in (data or {}).keys())[:20]})
         db.session.commit()
         return exercise.to_dict()
 
@@ -478,6 +557,7 @@ class ExerciseService:
         if not cls.check_manage_permission(exercise, user):
             raise ExerciseServiceError("คุณไม่มีสิทธิ์ลบแบบฝึกหัดนี้", 403)
 
+        record_audit(user, "EXERCISE_DELETED", "exercise", exercise.exercise_id, {"title": exercise.title})
         db.session.delete(exercise)
         db.session.commit()
         return True
@@ -499,6 +579,7 @@ class ExerciseService:
         current.append(new_item)
         exercise.contents_data = current
         exercise.updated_at = datetime.now(timezone.utc)
+        record_audit(user, "EXERCISE_UPDATED", "exercise", exercise.exercise_id, {"title": exercise.title, "change": "add_content"})
         db.session.commit()
         return new_item
 
@@ -521,6 +602,7 @@ class ExerciseService:
         current[found_idx] = updated_item
         exercise.contents_data = current
         exercise.updated_at = datetime.now(timezone.utc)
+        record_audit(user, "EXERCISE_UPDATED", "exercise", exercise.exercise_id, {"title": exercise.title, "change": "update_content"})
         db.session.commit()
         return updated_item
 
@@ -540,6 +622,7 @@ class ExerciseService:
 
         exercise.contents_data = new_list
         exercise.updated_at = datetime.now(timezone.utc)
+        record_audit(user, "EXERCISE_UPDATED", "exercise", exercise.exercise_id, {"title": exercise.title, "change": "delete_content"})
         db.session.commit()
         return True
 
@@ -561,6 +644,7 @@ class ExerciseService:
         current.append(new_act)
         exercise.activities_data = current
         exercise.updated_at = datetime.now(timezone.utc)
+        record_audit(user, "EXERCISE_UPDATED", "exercise", exercise.exercise_id, {"title": exercise.title, "change": "add_activity"})
         db.session.commit()
         return new_act
 
@@ -583,6 +667,7 @@ class ExerciseService:
         current[found_idx] = updated_act
         exercise.activities_data = current
         exercise.updated_at = datetime.now(timezone.utc)
+        record_audit(user, "EXERCISE_UPDATED", "exercise", exercise.exercise_id, {"title": exercise.title, "change": "update_activity"})
         db.session.commit()
         return updated_act
 
@@ -602,6 +687,7 @@ class ExerciseService:
 
         exercise.activities_data = new_list
         exercise.updated_at = datetime.now(timezone.utc)
+        record_audit(user, "EXERCISE_UPDATED", "exercise", exercise.exercise_id, {"title": exercise.title, "change": "delete_activity"})
         db.session.commit()
         return True
 
@@ -691,6 +777,13 @@ class ExerciseService:
 
         if exercise.status != "published" and not cls.check_manage_permission(exercise, user):
             raise ExerciseServiceError("แบบฝึกหัดนี้ยังไม่เปิดให้เข้าทำ", 400)
+
+        # แบบฝึกหัดประจำบท: ผู้เรียนต้องเรียนบทก่อนหน้าให้จบก่อน (เหมือนแบบทดสอบท้ายบท)
+        if exercise.lesson:
+            from app.services.lesson_service import LessonService
+            unlocked, _reason = LessonService.is_lesson_unlocked_for_user(exercise.lesson, user)
+            if not unlocked:
+                raise ExerciseServiceError("แบบฝึกหัดนี้ยังล็อกอยู่ กรุณาเรียนบทก่อนหน้าให้จบก่อน", 403)
 
         # Check existing attempts
         attempts = ExerciseAttempt.query.filter_by(
@@ -864,6 +957,32 @@ class ExerciseService:
                 if user_ans is not None and str(user_ans).strip():
                     is_correct = True
 
+            elif act_type == "matching":
+                # คำตอบ: {"ฝั่งซ้าย": "ฝั่งขวา"} ให้คะแนนตามสัดส่วนคู่ที่ถูก
+                pairs = act.get("pairs") or []
+                answer_map = {}
+                if isinstance(user_ans, dict):
+                    answer_map = {str(k).strip().casefold(): str(v).strip().casefold() for k, v in user_ans.items() if v is not None}
+                correct_pairs = sum(
+                    1 for p in pairs
+                    if answer_map.get(str(p.get("left")).strip().casefold()) == str(p.get("right")).strip().casefold()
+                )
+                if pairs:
+                    is_correct = correct_pairs == len(pairs)
+                    item_score = round(max_act_score * correct_pairs / len(pairs), 2)
+
+            elif act_type == "ordering":
+                # คำตอบ: รายการเรียงตามที่ผู้เรียนจัด ให้คะแนนตามสัดส่วนตำแหน่งที่ถูก
+                items = act.get("items") or []
+                given = [str(x).strip().casefold() for x in user_ans] if isinstance(user_ans, list) else []
+                correct_pos = sum(
+                    1 for i, x in enumerate(items)
+                    if i < len(given) and given[i] == str(x).strip().casefold()
+                )
+                if items:
+                    is_correct = correct_pos == len(items) and len(given) == len(items)
+                    item_score = round(max_act_score * correct_pos / len(items), 2)
+
             if is_correct:
                 item_score = max_act_score
 
@@ -928,12 +1047,15 @@ class ExerciseService:
                 user_level = ul_query.first()
                 if not user_level:
                     base_level = Level.query.order_by(Level.level_number.asc()).first()
-                    user_level = UserLevel(
-                        user_id=user.user_id,
-                        level_id=base_level.level_id if base_level else uuid.uuid4(),
-                        current_xp=xp_earned
-                    )
-                    db.session.add(user_level)
+                    # ถ้ายังไม่มีตาราง Level ในระบบ (ฐานข้อมูลใหม่) ข้ามการสร้างระดับไปก่อน
+                    # เดิมสุ่ม level_id ที่ไม่มีอยู่จริง ทำให้ส่งแบบฝึกหัดไม่ได้ทั้งครั้ง (Foreign Key ผิด)
+                    if base_level:
+                        user_level = UserLevel(
+                            user_id=user.user_id,
+                            level_id=base_level.level_id,
+                            current_xp=xp_earned
+                        )
+                        db.session.add(user_level)
                 else:
                     user_level.current_xp = (user_level.current_xp or 0) + xp_earned
                     user_level.updated_at = datetime.now(timezone.utc)
@@ -960,22 +1082,20 @@ class ExerciseService:
         attempt.submitted_at = now
 
         # Update Progress Tracking (Module 4)
+        # Phase 2 (I-01): ทำแบบฝึกหัดผ่านไม่ถือว่าเรียนจบบท
+        # บทจะ "เรียนจบแล้ว" เฉพาะเมื่อผู้เรียนกดปุ่มเรียนจบแล้ว (ต้องดูวิดีโอถึงเกณฑ์ก่อน)
+        # ที่นี่แค่บันทึกว่าเริ่มเรียนบทนี้แล้ว ถ้ายังไม่มีสถานะ
         if exercise.lesson_id:
             lesson_prog = LessonProgress.query.filter_by(
                 user_id=user.user_id,
                 lesson_id=exercise.lesson_id
             ).first()
             if not lesson_prog:
-                lesson_prog = LessonProgress(
+                db.session.add(LessonProgress(
                     user_id=user.user_id,
                     lesson_id=exercise.lesson_id,
-                    status="completed" if is_passed else "in_progress",
-                    completed_at=now if is_passed else None
-                )
-                db.session.add(lesson_prog)
-            elif is_passed:
-                lesson_prog.status = "completed"
-                lesson_prog.completed_at = now
+                    status="in_progress",
+                ))
 
         # Record event in learning_activities
         event = LearningActivity(
